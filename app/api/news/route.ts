@@ -27,44 +27,33 @@ const TIME_RANGES: Record<string, number> = {
   '1m': 30 * 24 * 60 * 60 * 1000,
 }
 
-/* ───────────────────────────────────────────────
-   Synonym expansion — when a user types a broad
-   term, also match related words so results
-   aren't missed due to phrasing differences.
-   ─────────────────────────────────────────────── */
-
 const SYNONYMS: Record<string, string[]> = {
-  funding: ['funding', 'fundraise', 'fundraising', 'raised', 'raises', 'raise', 'round', 'investment', 'investors', 'backed', 'capital', 'venture', 'series a', 'series b', 'series c', 'series d', 'seed', 'pre-seed', 'valuation', 'ipo'],
-  investment: ['investment', 'invest', 'funding', 'raised', 'round', 'venture', 'capital', 'backed'],
-  series: ['series a', 'series b', 'series c', 'series d', 'series e', 'funding round', 'raise'],
-  acquisition: ['acquisition', 'acquired', 'acquires', 'merger', 'merges', 'buyout', 'takeover'],
-  robotics: ['robotics', 'robot', 'robots', 'robotic', 'humanoid', 'cobot', 'automation'],
-  humanoid: ['humanoid', 'bipedal', 'figure ai', 'optimus', 'digit', 'atlas', 'unitree', '1x', 'neo'],
-  drone: ['drone', 'drones', 'uav', 'uavs', 'aerial', 'quadcopter', 'uncrewed'],
-  autonomous: ['autonomous', 'self-driving', 'driverless', 'autopilot', 'adas', 'robotaxi'],
-  ai: ['artificial intelligence', 'ai ', 'machine learning', 'deep learning', 'neural network', 'llm', 'foundation model'],
-  agriculture: ['agriculture', 'farming', 'agtech', 'ag tech', 'crop', 'harvest', 'precision ag', 'agri'],
+  funding: ['funding', 'fundraise', 'fundraising', 'funded', 'series a', 'series b', 'series c', 'series d', 'seed round', 'pre-seed', 'raised $', 'raises $', 'million round', 'billion round', 'venture capital', 'venture funding'],
+  investment: ['investment', 'investing', 'investor', 'investors', 'venture capital', 'funding round'],
+  raised: ['raised $', 'raises $', 'fundraise', 'funding round', 'series a', 'series b', 'series c'],
+  series: ['series a', 'series b', 'series c', 'series d', 'series e', 'funding round'],
+  acquisition: ['acquisition', 'acquired', 'acquires', 'acquiring', 'merger', 'merges', 'buyout', 'takeover'],
+  robotics: ['robotics', 'robot', 'robots', 'robotic'],
+  humanoid: ['humanoid', 'bipedal', 'figure ai', 'optimus', 'atlas', 'unitree'],
+  drone: ['drone', 'drones', 'uav', 'uavs', 'quadcopter', 'uncrewed aerial'],
+  autonomous: ['autonomous', 'self-driving', 'driverless', 'autopilot', 'robotaxi'],
+  agriculture: ['agriculture', 'farming', 'agtech', 'ag tech', 'precision ag', 'agri'],
+  ipo: ['ipo', 'initial public offering', 'public offering', 'goes public', 'going public'],
+  valuation: ['valuation', 'valued at', 'worth $', 'market cap'],
 }
 
 function expandTerms(input: string): string[] {
   const words = input.toLowerCase().split(/\s+/).filter(Boolean)
   const expanded = new Set<string>()
 
-  // Always add the original terms
+  expanded.add(input.toLowerCase())
   for (const w of words) expanded.add(w)
 
-  // Also add the full input as a phrase
-  expanded.add(input.toLowerCase())
-
-  // Expand synonyms
   for (const w of words) {
     const syns = SYNONYMS[w]
-    if (syns) {
-      for (const s of syns) expanded.add(s)
-    }
+    if (syns) for (const s of syns) expanded.add(s)
   }
 
-  // Check multi-word keys (e.g. user types "series c round")
   const fullInput = input.toLowerCase()
   for (const [key, syns] of Object.entries(SYNONYMS)) {
     if (fullInput.includes(key)) {
@@ -73,6 +62,25 @@ function expandTerms(input: string): string[] {
   }
 
   return Array.from(expanded)
+}
+
+function termMatches(haystack: string, term: string): boolean {
+  if (term.length <= 3) {
+    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    return new RegExp(`\\b${escaped}\\b`).test(haystack)
+  }
+  return haystack.includes(term)
+}
+
+function scoreArticle(item: NewsItem, terms: string[]): number {
+  const title = item.title.toLowerCase()
+  const snippet = item.snippet.toLowerCase()
+  let score = 0
+  for (const t of terms) {
+    if (termMatches(title, t)) score += 3
+    if (termMatches(snippet, t)) score += 1
+  }
+  return score
 }
 
 async function fetchFeed(url: string, source: string): Promise<NewsItem[]> {
@@ -123,22 +131,30 @@ export async function GET(req: NextRequest) {
     })
   }
 
-  // Keyword filtering with synonym expansion
-  const rawSearch = [query, category].filter(Boolean).join(' ')
-  if (rawSearch) {
-    const expandedTerms = expandTerms(rawSearch)
+  // Category filter — narrow to topic first
+  if (category) {
+    const catTerms = category.toLowerCase().split(/\s+/).filter(Boolean)
     items = items.filter((item) => {
       const haystack = `${item.title} ${item.snippet} ${item.source}`.toLowerCase()
-      return expandedTerms.some((t) => haystack.includes(t))
+      return catTerms.some((t) => termMatches(haystack, t))
     })
   }
 
-  // Sort newest first
-  items.sort((a, b) => {
-    const ta = a.pubDate ? new Date(a.pubDate).getTime() : 0
-    const tb = b.pubDate ? new Date(b.pubDate).getTime() : 0
-    return tb - ta
-  })
+  // Query filter — score and rank by relevance
+  if (query) {
+    const queryTerms = expandTerms(query)
+    const scored = items
+      .map((item) => ({ item, score: scoreArticle(item, queryTerms) }))
+      .filter((s) => s.score > 0)
+      .sort((a, b) => b.score - a.score)
+    items = scored.map((s) => s.item)
+  } else {
+    items.sort((a, b) => {
+      const ta = a.pubDate ? new Date(a.pubDate).getTime() : 0
+      const tb = b.pubDate ? new Date(b.pubDate).getTime() : 0
+      return tb - ta
+    })
+  }
 
   // De-duplicate by link
   const unique = Array.from(new Map(items.map((i) => [i.link, i])).values())
